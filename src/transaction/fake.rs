@@ -255,6 +255,14 @@ impl Host for FakeHost {
         self.committed_floors.push(floor.clone());
         Ok(())
     }
+    fn floor_committed(&self, floor: &super::PendingFloor) -> Result<bool, String> {
+        Ok(self.committed_floors.iter().any(|f| {
+            f.host_id == floor.host_id
+                && f.epoch >= floor.epoch
+                && f.min_floor >= floor.min_floor
+                && f.system_path == floor.system_path
+        }))
+    }
 }
 
 /// Records what a client would have been told.

@@ -149,11 +149,12 @@ in
         });
         default = lib.optionals config.services.openssh.enable (
           if (config.services.openssh.listenAddresses or [ ]) != [ ] then
-            map (l: {
-              addr = l.addr;
-              port = if (l.port or null) != null then l.port else builtins.head config.services.openssh.ports;
-              allowWildcard = false;
-            }) config.services.openssh.listenAddresses
+            lib.concatMap (l:
+              if (l.port or null) != null then
+                [ { addr = l.addr; port = l.port; allowWildcard = false; } ]
+              else
+                map (port: { addr = l.addr; inherit port; allowWildcard = false; }) config.services.openssh.ports
+            ) config.services.openssh.listenAddresses
           else
             lib.concatMap (port: [
               { addr = "0.0.0.0"; inherit port; allowWildcard = false; }

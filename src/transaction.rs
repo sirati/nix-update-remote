@@ -141,6 +141,11 @@ pub trait Host {
     fn commit_floor(&mut self, _floor: &PendingFloor) -> Result<(), String> {
         Ok(())
     }
+    /// Returns true when `rollback-floor.json` already records at least `floor`
+    /// for `floor.system_path` (detects crashes between `commit_floor` and `clear_journal`).
+    fn floor_committed(&self, _floor: &PendingFloor) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -462,15 +467,21 @@ fn verify_restored(host: &mut dyn Host, journal: &Journal) -> Vec<String> {
     problems
 }
 
-/// Rolls back a switch that a previous daemon left unfinished.
-pub fn recover(host: &mut dyn Host, events: &mut dyn Events) -> Option<(Journal, Outcome)> {
+/// Recovers or rolls back a switch that a previous daemon left unfinished.
+/// Returns `Err` when a committed update's pending rollback floor cannot be
+/// durably replayed, so the daemon refuses to resume post-commit work or
+/// accept new transactions until the floor failure is resolved.
+pub fn recover(
+    host: &mut dyn Host,
+    events: &mut dyn Events,
+) -> Result<Option<(Journal, Outcome)>, String> {
     let journal = match host.read_journal() {
         Ok(Some(journal)) => journal,
-        Ok(None) => return None,
+        Ok(None) => return Ok(None),
         Err(error) => {
             eprintln!("nix-update-remote: discarding unreadable update journal: {error}");
             let _ = host.clear_journal();
-            return None;
+            return Ok(None);
         }
     };
     if host.boot_id().ok().as_deref() != Some(journal.boot_id.as_str()) {
@@ -480,16 +491,16 @@ pub fn recover(host: &mut dyn Host, events: &mut dyn Events) -> Option<(Journal,
         if journal.phase == Phase::Committing
             && host.current_system().as_deref() == Some(journal.new_system.as_path())
             && let Some(ref floor) = journal.pending_floor
-            && let Err(error) = host.commit_floor(floor)
         {
-            eprintln!(
-                "nix-update-remote: failed to replay pending rollback floor after reboot: {error}"
-            );
-            return None;
+            host.commit_floor(floor).map_err(|error| {
+                format!(
+                    "failed to replay pending rollback floor after reboot (journal retained): {error}"
+                )
+            })?;
         }
         eprintln!("nix-update-remote: discarding the update journal of an earlier boot");
         let _ = host.clear_journal();
-        return None;
+        return Ok(None);
     }
     if let Err(error) = host.wait_switch_lock(events) {
         eprintln!("nix-update-remote: {error}");
@@ -500,14 +511,26 @@ pub fn recover(host: &mut dyn Host, events: &mut dyn Events) -> Option<(Journal,
     {
         eprintln!("nix-update-remote: another switch replaced the interrupted update; not rolling back");
         let _ = host.clear_journal();
-        return None;
+        return Ok(None);
+    }
+    if journal.phase == Phase::Committing
+        && current.as_deref() == Some(journal.new_system.as_path())
+        && let Some(ref floor) = journal.pending_floor
+        && host.floor_committed(floor)?
+    {
+        eprintln!(
+            "nix-update-remote: interrupted switch already committed its rollback floor; keeping {}",
+            journal.new_system.display()
+        );
+        let _ = host.clear_journal();
+        return Ok(None);
     }
     let failure = format!(
         "the update daemon was interrupted while switching to {}",
         journal.new_system.display()
     );
     let outcome = rollback(host, &journal, failure, events);
-    Some((journal, outcome))
+    Ok(Some((journal, outcome)))
 }
 
 #[cfg(test)]

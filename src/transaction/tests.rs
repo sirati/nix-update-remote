@@ -202,7 +202,7 @@ fn interrupted_switch_is_rolled_back_when_the_daemon_starts() {
     host.switch(&path("new"), Action::Test, None, &mut events).unwrap();
     host.set_profile(&path("new")).unwrap();
     host.boot_entry = Some(path("new"));
-    let (_, outcome) = recover(&mut host, &mut events).unwrap();
+    let (_, outcome) = recover(&mut host, &mut events).unwrap().unwrap();
     assert!(
         matches!(&outcome, Outcome::RolledBack { failure, .. } if failure.contains("interrupted")),
         "{outcome:?}"
@@ -225,7 +225,7 @@ fn recovery_ignores_journals_of_other_boots_and_foreign_switches() {
     };
     host.journal = Some(journal.clone());
     let mut events = Recorder::default();
-    assert!(recover(&mut host, &mut events).is_none());
+    assert!(recover(&mut host, &mut events).unwrap().is_none());
     assert_eq!(host.journal, None);
     assert!(!host.log.iter().any(|e| e.starts_with("test")));
 
@@ -234,7 +234,7 @@ fn recovery_ignores_journals_of_other_boots_and_foreign_switches() {
     host.switch(&path("third"), Action::Test, None, &mut events).unwrap();
     host.journal = Some(Journal { boot_id: "boot-a".into(), ..journal });
     host.log.clear();
-    assert!(recover(&mut host, &mut events).is_none());
+    assert!(recover(&mut host, &mut events).unwrap().is_none());
     assert_eq!(host.current, path("third"));
     assert_eq!(host.log, ["clear journal"]);
 }
@@ -369,7 +369,58 @@ fn rollback_floor_commits_before_journal_clear_and_rolls_back_on_floor_failure()
         pending_floor: Some(floor.clone()),
     });
     let mut events = Recorder::default();
-    assert!(recover(&mut rebooted, &mut events).is_none());
-    assert_eq!(rebooted.committed_floors, [floor]);
+    assert!(recover(&mut rebooted, &mut events).unwrap().is_none());
+    assert_eq!(rebooted.committed_floors, [floor.clone()]);
     assert_eq!(rebooted.journal, None);
+
+    // Reboot floor-persistence failure must return Err and retain tx.json so
+    // daemon startup fails closed instead of accepting further updates.
+    let mut reboot_fail = host_with(new_system());
+    reboot_fail.activate_for_test(&path("new"), new_system());
+    reboot_fail.boot_id = "boot-b".into();
+    reboot_fail.floor_commit_fails = true;
+    reboot_fail.journal = Some(Journal {
+        boot_id: "boot-a".into(),
+        previous_system: path("old"),
+        previous_profile: Some("system-1-link".into()),
+        new_system: path("new"),
+        phase: Phase::Committing,
+        failed_before: BTreeSet::new(),
+        running_before: BTreeSet::new(),
+        pending_floor: Some(floor.clone()),
+    });
+    let mut events = Recorder::default();
+    assert!(
+        recover(&mut reboot_fail, &mut events)
+            .unwrap_err()
+            .contains("failed to replay pending rollback floor"),
+        "reboot floor failure must abort startup"
+    );
+    assert!(reboot_fail.journal.is_some(), "tx.json must be retained on floor replay failure");
+
+    // Same-boot crash AFTER commit_floor persisted rollback-floor.json but
+    // BEFORE clear_journal finished must preserve the durably committed update
+    // instead of rolling it back.
+    let mut same_boot_committed = host_with(new_system());
+    same_boot_committed.activate_for_test(&path("new"), new_system());
+    same_boot_committed.set_profile(&path("new")).unwrap();
+    same_boot_committed.boot_entry = Some(path("new"));
+    same_boot_committed.committed_floors.push(floor.clone());
+    same_boot_committed.journal = Some(Journal {
+        boot_id: "boot-a".into(),
+        previous_system: path("old"),
+        previous_profile: Some("system-1-link".into()),
+        new_system: path("new"),
+        phase: Phase::Committing,
+        failed_before: BTreeSet::new(),
+        running_before: BTreeSet::new(),
+        pending_floor: Some(floor),
+    });
+    same_boot_committed.log.clear();
+    let mut events = Recorder::default();
+    assert!(recover(&mut same_boot_committed, &mut events).unwrap().is_none());
+    assert_eq!(same_boot_committed.current, path("new"));
+    assert_eq!(same_boot_committed.profile_system(), Some(path("new")));
+    assert_eq!(same_boot_committed.journal, None);
+    assert_eq!(same_boot_committed.log, ["clear journal"]);
 }

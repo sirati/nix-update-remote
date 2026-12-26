@@ -133,9 +133,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut follow = Follow::start(&options);
     if options.artifact_prepare.is_none() {
         // A switch that an earlier daemon left unfinished is undone before
-        // the next update can start.
+        // the next update can start. If replaying a committed rollback floor
+        // fails, refuse to start or accept further updates until resolved.
         let mut host = options.host()?;
-        if let Some((journal, outcome)) = transaction::recover(&mut host, &mut LogEvents) {
+        if let Some((journal, outcome)) = transaction::recover(&mut host, &mut LogEvents)? {
             let result = report_outcome(&outcome);
             record_event(&options, &journal.new_system, "after", result);
         }

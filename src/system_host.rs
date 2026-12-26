@@ -670,6 +670,14 @@ impl Host for SystemHost<'_> {
         )?;
         Ok(())
     }
+
+    fn floor_committed(&self, floor: &crate::transaction::PendingFloor) -> Result<bool, String> {
+        let floor_path = self.state_dir.join("rollback-floor.json");
+        let state = crate::envelope::read_floor(&floor_path, &floor.host_id)?;
+        Ok(state.last_committed_epoch >= floor.epoch
+            && state.min_epoch >= floor.min_floor
+            && state.last_system == floor.system_path)
+    }
 }
 
 fn boottime_secs() -> u64 {
