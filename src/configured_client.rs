@@ -153,8 +153,9 @@ pub fn deploy(args: &[String]) -> Result<(), String> {
         for argument in arguments { child.arg("--login-approval-arg").arg(argument); }
     }
     child.args(reporter_arguments("failure", &plan.failure_command, &replacements));
-    // Only closure switches commit with warnings.
+    // Only closure switches commit with warnings and envelopes.
     if plan.backend == "deploy" {
+        child.arg("--envelope-host-id").arg(&plan.host);
         child.args(reporter_arguments("warning", &plan.warning_command, &replacements));
         child.args(reporter_arguments("progress", &plan.progress_command, &replacements));
     }

@@ -79,7 +79,6 @@ impl SshListener {
                 match target {
                     IpAddr::V4(_) => {
                         endpoints.contains(&(IpAddr::V4(Ipv4Addr::UNSPECIFIED), self.port))
-                            || endpoints.contains(&(IpAddr::V6(Ipv6Addr::UNSPECIFIED), self.port))
                     }
                     IpAddr::V6(_) => {
                         endpoints.contains(&(IpAddr::V6(Ipv6Addr::UNSPECIFIED), self.port))
@@ -659,6 +658,18 @@ impl Host for SystemHost<'_> {
             .and_then(|()| self.publish_status(None))
             .and_then(|()| self.publish_phase(None))
     }
+
+    fn commit_floor(&mut self, floor: &crate::transaction::PendingFloor) -> Result<(), String> {
+        let floor_path = self.state_dir.join("rollback-floor.json");
+        crate::envelope::commit_floor_values(
+            &floor_path,
+            &floor.host_id,
+            floor.epoch,
+            floor.min_floor,
+            &floor.system_path,
+        )?;
+        Ok(())
+    }
 }
 
 fn boottime_secs() -> u64 {
@@ -691,6 +702,7 @@ mod tests {
         let other_v6 = SshListener::parse_spec("[2001:db8::2]:22").unwrap();
         let strict_wildcard = SshListener::parse_spec("[2001:db8::2]:2222").unwrap();
         let allow_wildcard = SshListener::parse_spec("[2001:db8::2]:2222:wildcard").unwrap();
+        let v4_on_v6_wildcard = SshListener::parse_spec("192.0.2.9:2222:wildcard").unwrap();
 
         assert!(exact_v4.satisfied_by(&endpoints));
         assert!(!other_v4.satisfied_by(&endpoints));
@@ -698,6 +710,7 @@ mod tests {
         assert!(!other_v6.satisfied_by(&endpoints));
         assert!(!strict_wildcard.satisfied_by(&endpoints));
         assert!(allow_wildcard.satisfied_by(&endpoints));
+        assert!(!v4_on_v6_wildcard.satisfied_by(&endpoints));
     }
 
     #[test]
@@ -762,6 +775,7 @@ mod tests {
             phase: crate::transaction::Phase::Committing,
             failed_before: BTreeSet::new(),
             running_before: BTreeSet::from(["sshd.service".to_owned()]),
+            pending_floor: None,
         };
         let phase = directory.join("transaction-phase");
         host.write_journal(&Journal { phase: crate::transaction::Phase::Activating, ..journal.clone() }).unwrap();

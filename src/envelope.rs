@@ -287,13 +287,29 @@ pub fn commit_floor(
     host_id: &str,
     envelope: &SignedClosureEnvelope,
 ) -> Result<RollbackFloorState, String> {
+    commit_floor_values(
+        path,
+        host_id,
+        envelope.epoch,
+        envelope.min_floor,
+        &envelope.system_path,
+    )
+}
+
+pub fn commit_floor_values(
+    path: &Path,
+    host_id: &str,
+    epoch: u64,
+    min_floor: u64,
+    system_path: &Path,
+) -> Result<RollbackFloorState, String> {
     let current = read_floor(path, host_id)?;
     let updated = RollbackFloorState {
         schema_version: 1,
         host_id: host_id.to_owned(),
-        last_committed_epoch: current.last_committed_epoch.max(envelope.epoch),
-        min_epoch: current.min_epoch.max(envelope.min_floor),
-        last_system: envelope.system_path.clone(),
+        last_committed_epoch: current.last_committed_epoch.max(epoch),
+        min_epoch: current.min_epoch.max(min_floor),
+        last_system: system_path.to_owned(),
     };
     let parent = path
         .parent()

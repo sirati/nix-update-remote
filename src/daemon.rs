@@ -710,12 +710,13 @@ fn switch_marked(
     options: &Options,
     host: &mut dyn transaction::Host,
     resolved: &Path,
+    pending_floor: Option<transaction::PendingFloor>,
     events: &mut dyn Events,
 ) -> Result<Outcome, String> {
     if !options.commit_units.is_empty() {
         mark_pending(&options.commit_units_pending, resolved)?;
     }
-    let outcome = transaction::update(host, resolved, events);
+    let outcome = transaction::update_with_floor(host, resolved, pending_floor, events);
     if !matches!(outcome, Ok(Outcome::Committed { .. }))
         && !options.commit_units.is_empty()
         && let Err(error) = clear_pending(&options.commit_units_pending)
@@ -863,20 +864,22 @@ fn apply_switch(stream: &mut UnixStream, options: &Options) -> Reply {
         Err(error) => return Reply::Rejected(error),
     };
     record_event(options, &resolved, "before", "pending");
-    let outcome = switch_marked(options, &mut host, &resolved, &mut StreamEvents(stream));
+    let pending_floor = envelope.as_ref().map(|env_val| transaction::PendingFloor {
+        host_id: options.host_id.clone(),
+        epoch: env_val.epoch,
+        min_floor: env_val.min_floor,
+        system_path: env_val.system_path.clone(),
+    });
+    let outcome = switch_marked(
+        options,
+        &mut host,
+        &resolved,
+        pending_floor,
+        &mut StreamEvents(stream),
+    );
     let (result, reply) = match outcome {
         Err(error) => ("failure", Reply::Rejected(error)),
         Ok(outcome) => {
-            if matches!(outcome, Outcome::Committed { .. })
-                && let Some(ref env_val) = envelope
-                && let Err(error) = envelope::commit_floor(
-                    &options.rollback_floor_path(),
-                    &options.host_id,
-                    env_val,
-                )
-            {
-                eprintln!("nix-update-remote: failed to advance rollback floor: {error}");
-            }
             let result = report_outcome(&outcome);
             (result, match outcome {
                 Outcome::Committed { .. } => Reply::Switched(resolved.clone(), false),
@@ -1117,14 +1120,14 @@ mod pending_tests {
         // A switch that commits leaves its units pending until they start:
         // a reboot right after the commit keeps the mark.
         let mut host = FakeHost::running(("old", system(&["sshd.service"])), ("new", system(&["sshd.service"])));
-        let outcome = switch_marked(&options, &mut host, &path("new"), &mut LogEvents).unwrap();
+        let outcome = switch_marked(&options, &mut host, &path("new"), None, &mut LogEvents).unwrap();
         assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
         assert_eq!(read_pending(&pending).unwrap(), Some(path("new")));
         // A switch that rolls back leaves nothing pending.
         let mut broken = system(&["sshd.service", "app.service"]);
         broken.failing.insert("app.service".into());
         let mut host = FakeHost::running(("old", system(&["sshd.service"])), ("new", broken));
-        let outcome = switch_marked(&options, &mut host, &path("new"), &mut LogEvents).unwrap();
+        let outcome = switch_marked(&options, &mut host, &path("new"), None, &mut LogEvents).unwrap();
         assert!(matches!(outcome, Outcome::RolledBack { .. }), "{outcome:?}");
         assert_eq!(read_pending(&pending).unwrap(), None);
 

@@ -36,6 +36,8 @@ pub struct FakeHost {
     pub journal: Option<Journal>,
     pub boot_id: String,
     pub journal_write_fails: bool,
+    pub floor_commit_fails: bool,
+    pub committed_floors: Vec<super::PendingFloor>,
     /// Systems whose `test` exits before it activates anything.
     pub never_activates: BTreeSet<PathBuf>,
     pub log: Vec<String>,
@@ -243,6 +245,14 @@ impl Host for FakeHost {
     fn clear_journal(&mut self) -> Result<(), String> {
         self.log.push("clear journal".into());
         self.journal = None;
+        Ok(())
+    }
+    fn commit_floor(&mut self, floor: &super::PendingFloor) -> Result<(), String> {
+        if self.floor_commit_fails {
+            return Err("disk full persisting rollback floor".into());
+        }
+        self.log.push(format!("commit floor {}", floor.epoch));
+        self.committed_floors.push(floor.clone());
         Ok(())
     }
 }

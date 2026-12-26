@@ -32,6 +32,15 @@ struct Options {
     /// Nix public keys whose existing signatures on closure paths are used
     /// instead of asking the external signer again.
     reuse_signature_keys: Vec<String>,
+    /// Optional explicit host ID for SignedClosureEnvelope (defaults to remote
+    /// `epoch-status` hostId when signing an envelope).
+    envelope_host_id: Option<String>,
+    /// Lifetime (seconds) for minted SignedClosureEnvelope (defaults to 3600).
+    envelope_ttl_secs: u64,
+    /// Optional explicit minimum rollback floor to advance in the envelope.
+    envelope_min_floor: Option<u64>,
+    /// Disable automatic SignedClosureEnvelope generation even when a local key is present.
+    no_envelope: bool,
 }
 
 pub fn deploy(args: &[String]) -> Result<(), String> {
@@ -236,6 +245,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut progress_command = None;
     let mut progress_args = Vec::new();
     let mut reuse_signature_keys = Vec::new();
+    let mut envelope_host_id = None;
+    let mut envelope_ttl_secs = 3600u64;
+    let mut envelope_min_floor = None;
+    let mut no_envelope = false;
     let mut login_approval = crate::login_approval::LoginApproval::default();
     let mut once = crate::options::Once::default();
     let mut iter = args.iter();
@@ -300,6 +313,25 @@ fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--reuse-signatures-by" => reuse_signature_keys
                 .push(iter.next().ok_or("missing signature key")?.clone()),
+            "--envelope-host-id" => {
+                envelope_host_id = Some(iter.next().ok_or("missing --envelope-host-id value")?.clone());
+            }
+            "--envelope-ttl-seconds" => {
+                envelope_ttl_secs = iter
+                    .next()
+                    .ok_or("missing --envelope-ttl-seconds value")?
+                    .parse()
+                    .map_err(|_| "invalid --envelope-ttl-seconds value")?;
+            }
+            "--envelope-min-floor" => {
+                envelope_min_floor = Some(
+                    iter.next()
+                        .ok_or("missing --envelope-min-floor value")?
+                        .parse()
+                        .map_err(|_| "invalid --envelope-min-floor value")?,
+                );
+            }
+            "--no-envelope" => no_envelope = true,
             _ => return Err(format!("unknown deploy argument: {arg}")),
         }
     }
@@ -362,6 +394,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
         progress_command,
         progress_args,
         reuse_signature_keys,
+        envelope_host_id,
+        envelope_ttl_secs,
+        envelope_min_floor,
+        no_envelope,
     })
 }
 
@@ -438,6 +474,95 @@ impl Drop for ApplyChild {
 /// brokers send keepalives; older ones are silent until their verdict.
 const SILENCE_LIMIT: Duration = Duration::from_secs(600);
 
+fn read_signing_key_spec(options: &Options) -> Result<Option<String>, String> {
+    if let Some(key) = &options.signing_key {
+        let raw = fs::read_to_string(key)
+            .map_err(|e| format!("reading signing key {}: {e}", key.display()))?;
+        return Ok(Some(raw.trim().to_owned()));
+    }
+    if let Some(cmd) = &options.key_command {
+        let output = Command::new(cmd)
+            .args(&options.key_args)
+            .stdin(Stdio::null())
+            .managed_output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err("reading signing key from key provider failed".into());
+        }
+        let raw = String::from_utf8(output.stdout)
+            .map_err(|_| "key provider output is not UTF-8")?;
+        return Ok(Some(raw.trim().to_owned()));
+    }
+    Ok(None)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteEpochStatus {
+    host_id: String,
+    last_committed_epoch: u64,
+    min_epoch: u64,
+    clock_unix: u64,
+}
+
+fn query_epoch_status(transport: &Transport) -> Option<RemoteEpochStatus> {
+    let output = Command::new("ssh")
+        .args(transport.channel_args())
+        .args(["--", &transport.target, "epoch-status"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .managed_output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
+}
+
+fn build_signed_envelope(
+    options: &Options,
+    system: &Path,
+    transport: &Transport,
+) -> Result<Option<crate::envelope::SignedClosureEnvelope>, String> {
+    if options.no_envelope {
+        return Ok(None);
+    }
+    let Some(key_spec) = read_signing_key_spec(options)? else {
+        return Ok(None);
+    };
+    let Some(status) = query_epoch_status(transport) else {
+        // Legacy broker without epoch-status: fall back to unsigned SWITCH request.
+        return Ok(None);
+    };
+    let host_id = options
+        .envelope_host_id
+        .as_deref()
+        .unwrap_or(&status.host_id);
+    if host_id.is_empty() {
+        return Ok(None);
+    }
+    let next_epoch = status
+        .last_committed_epoch
+        .checked_add(1)
+        .ok_or("remote committed epoch overflow")?
+        .max(status.min_epoch);
+    let min_floor = options
+        .envelope_min_floor
+        .unwrap_or(status.min_epoch)
+        .min(next_epoch);
+    let issued_at = crate::envelope::now_unix()?.max(status.clock_unix);
+    let envelope = crate::envelope::sign_envelope(
+        &key_spec,
+        host_id,
+        system,
+        next_epoch,
+        min_floor,
+        issued_at,
+        options.envelope_ttl_secs,
+    )?;
+    Ok(Some(envelope))
+}
+
 fn apply(
     options: &Options,
     system: &Path,
@@ -445,6 +570,8 @@ fn apply(
     progress: &crate::progress::Reporter,
 ) -> Result<(), String> {
     let target = &options.target;
+    let envelope = build_signed_envelope(options, system, transport)?;
+    let request_payload = protocol::request_with_envelope(system, envelope.as_ref())?;
     let mut child = ApplyChild(
         Command::new("ssh")
             .args(transport.channel_args())
@@ -459,7 +586,7 @@ fn apply(
         .stdin
         .take()
         .ok_or("missing SSH stdin")?
-        .write_all(protocol::request(system).as_bytes())
+        .write_all(request_payload.as_bytes())
         .map_err(|e| e.to_string())?;
     let lines = read_lines(child.0.stdout.take().ok_or("missing SSH stdout")?);
     follow(

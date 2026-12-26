@@ -35,6 +35,15 @@ impl Phase {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct PendingFloor {
+    pub host_id: String,
+    pub epoch: u64,
+    pub min_floor: u64,
+    pub system_path: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Journal {
     pub boot_id: String,
     pub previous_system: PathBuf,
@@ -44,6 +53,9 @@ pub struct Journal {
     pub phase: Phase,
     pub failed_before: BTreeSet<String>,
     pub running_before: BTreeSet<String>,
+    /// Anti-rollback floor update that must be persisted before clearing the journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_floor: Option<PendingFloor>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +137,10 @@ pub trait Host {
     fn write_journal(&mut self, journal: &Journal) -> Result<(), String>;
     fn read_journal(&self) -> Result<Option<Journal>, String>;
     fn clear_journal(&mut self) -> Result<(), String>;
+    /// Persists the monotonic anti-rollback floor before the journal is cleared.
+    fn commit_floor(&mut self, _floor: &PendingFloor) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,6 +166,19 @@ fn list(units: &BTreeSet<String>) -> String {
 
 /// Switches to `new`. `Err` means nothing changed on the host.
 pub fn update(host: &mut dyn Host, new: &Path, events: &mut dyn Events) -> Result<Outcome, String> {
+    update_with_floor(host, new, None, events)
+}
+
+/// Switches to `new`, durably persisting `pending_floor` as part of the commit
+/// boundary (recorded in `tx.json`, persisted to `rollback-floor.json` before
+/// clearing `tx.json`, and replayed on crash recovery if the new system is
+/// already committed).
+pub fn update_with_floor(
+    host: &mut dyn Host,
+    new: &Path,
+    pending_floor: Option<PendingFloor>,
+    events: &mut dyn Events,
+) -> Result<Outcome, String> {
     let previous = host
         .current_system()
         .ok_or("cannot read the current system")?;
@@ -161,6 +190,7 @@ pub fn update(host: &mut dyn Host, new: &Path, events: &mut dyn Events) -> Resul
         phase: Phase::Activating,
         failed_before: host.failed_units()?,
         running_before: host.running_services()?,
+        pending_floor,
     };
     host.wait_switch_lock(events)?;
     host.write_journal(&journal)
@@ -206,6 +236,17 @@ pub fn update(host: &mut dyn Host, new: &Path, events: &mut dyn Events) -> Resul
             Err(error) => Err(format!("installing the bootloader failed: {error}")),
         });
     if let Err(failure) = commit {
+        events.failed(&failure);
+        return Ok(rollback(host, &journal, failure, events));
+    }
+    // Persist the monotonic rollback floor BEFORE clearing tx.json. If floor
+    // persistence fails, do not report a clean commit or drop the journal;
+    // roll back so an attacker/crash cannot leave a committed system with a
+    // stale rollback floor.
+    if let Some(ref floor) = journal.pending_floor
+        && let Err(error) = host.commit_floor(floor)
+    {
+        let failure = format!("persisting rollback floor failed: {error}");
         events.failed(&failure);
         return Ok(rollback(host, &journal, failure, events));
     }
@@ -433,8 +474,19 @@ pub fn recover(host: &mut dyn Host, events: &mut dyn Events) -> Option<(Journal,
         }
     };
     if host.boot_id().ok().as_deref() != Some(journal.boot_id.as_str()) {
-        // The bootloader chose the system at boot; the profile and the
-        // bootloader only name the new system once it passed its health gate.
+        // The bootloader chose the system at boot; if a previous boot crashed
+        // after committing the new system to the profile/bootloader but before
+        // persisting its rollback floor, advance the floor before clearing tx.json.
+        if journal.phase == Phase::Committing
+            && host.current_system().as_deref() == Some(journal.new_system.as_path())
+            && let Some(ref floor) = journal.pending_floor
+            && let Err(error) = host.commit_floor(floor)
+        {
+            eprintln!(
+                "nix-update-remote: failed to replay pending rollback floor after reboot: {error}"
+            );
+            return None;
+        }
         eprintln!("nix-update-remote: discarding the update journal of an earlier boot");
         let _ = host.clear_journal();
         return None;

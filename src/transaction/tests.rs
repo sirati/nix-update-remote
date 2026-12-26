@@ -193,6 +193,7 @@ fn interrupted_switch_is_rolled_back_when_the_daemon_starts() {
         phase: Phase::Committing,
         failed_before: ["pre-broken.service".to_owned()].into(),
         running_before: ["app.service".to_owned(), "sshd.service".to_owned()].into(),
+        pending_floor: None,
     };
     // The daemon died after it set the profile and while the bootloader
     // was being installed.
@@ -220,6 +221,7 @@ fn recovery_ignores_journals_of_other_boots_and_foreign_switches() {
         phase: Phase::Activating,
         failed_before: BTreeSet::new(),
         running_before: BTreeSet::new(),
+        pending_floor: None,
     };
     host.journal = Some(journal.clone());
     let mut events = Recorder::default();
@@ -318,4 +320,56 @@ fn each_stage_is_announced_as_it_starts() {
     unbootable.boot_exit = 1;
     let (_, events) = run(&mut host_with(unbootable));
     assert_eq!(events.1, [Activating, HealthGate, Committing, RollingBack]);
+}
+
+#[test]
+fn rollback_floor_commits_before_journal_clear_and_rolls_back_on_floor_failure() {
+    let floor = PendingFloor {
+        host_id: "host-a".into(),
+        epoch: 7,
+        min_floor: 5,
+        system_path: path("new"),
+    };
+
+    // Happy path: floor persists BEFORE clear_journal.
+    let mut host = host_with(new_system());
+    let mut events = Recorder::default();
+    let outcome = update_with_floor(&mut host, &path("new"), Some(floor.clone()), &mut events).unwrap();
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    let floor_idx = host.log.iter().position(|e| e == "commit floor 7").unwrap();
+    let clear_idx = host.log.iter().position(|e| e == "clear journal").unwrap();
+    assert!(floor_idx < clear_idx, "floor must persist before clearing tx.json: {:?}", host.log);
+    assert_eq!(host.committed_floors, [floor.clone()]);
+
+    // Failure path: floor persistence error triggers rollback instead of reporting success.
+    let mut failing = host_with(new_system());
+    failing.floor_commit_fails = true;
+    let mut events = Recorder::default();
+    let outcome = update_with_floor(&mut failing, &path("new"), Some(floor.clone()), &mut events).unwrap();
+    assert!(
+        matches!(&outcome, Outcome::RolledBack { failure, .. } if failure.contains("persisting rollback floor failed")),
+        "{outcome:?}"
+    );
+    assert_restored(&failing);
+    assert!(failing.committed_floors.is_empty());
+
+    // Reboot crash recovery: a Committing journal from an earlier boot that already
+    // booted into `new` replays its pending_floor before clearing tx.json.
+    let mut rebooted = host_with(new_system());
+    rebooted.activate_for_test(&path("new"), new_system());
+    rebooted.boot_id = "boot-b".into();
+    rebooted.journal = Some(Journal {
+        boot_id: "boot-a".into(),
+        previous_system: path("old"),
+        previous_profile: Some("system-1-link".into()),
+        new_system: path("new"),
+        phase: Phase::Committing,
+        failed_before: BTreeSet::new(),
+        running_before: BTreeSet::new(),
+        pending_floor: Some(floor.clone()),
+    });
+    let mut events = Recorder::default();
+    assert!(recover(&mut rebooted, &mut events).is_none());
+    assert_eq!(rebooted.committed_floors, [floor]);
+    assert_eq!(rebooted.journal, None);
 }

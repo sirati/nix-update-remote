@@ -86,6 +86,9 @@
           in
             assert closureHost.nix.settings.max-jobs == 0;
             assert (artifactHost.nix.settings.max-jobs or null) != 0;
+            assert closureHost.services.nixUpdateRemote.requireSignedEnvelope == true;
+            assert artifactHost.services.nixUpdateRemote.requireSignedEnvelope == false;
+            assert lib.hasInfix "--require-envelope" execStart;
             assert closureHost.services.nixUpdateRemote.stateDir == "/persistent/nix-update-remote";
             assert closureHost.services.nixUpdateRemote.statusFile == "/run/nix-update-remote/status.json";
             assert lib.hasInfix "--state-dir /persistent/nix-update-remote" execStart;

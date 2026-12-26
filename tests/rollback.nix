@@ -244,8 +244,12 @@ in
       assert f"after rolled-back {systems['broken']}" in events()
       reset_client()
 
-    with subtest("a healthy update commits the profile and the boot entry"):
+    with subtest("a healthy update commits the profile, boot entry, and advances the rollback floor"):
       client.succeed("touch /root/secrets-approve")
+      # Unsigned SWITCH must be rejected because requireSignedEnvelope defaults to true!
+      client.fail(
+        f"printf 'NIX_UPDATE_REMOTE_1\\nSWITCH\\n{systems['good']}\\n' | ssh update@machine apply"
+      )
       client.succeed(deploy("good"))
       good = state()
       assert good["current"] == systems["good"] and good["etc"] == "good", good
@@ -253,6 +257,19 @@ in
       assert good["boot"] == systems["good"], good
       assert_progress(verifying, activating, health, committing)
       client.succeed("test -e /root/secrets-deployed")
+      import json
+      floor = json.loads(machine.succeed("cat /persistent/nix-update-remote/rollback-floor.json"))
+      assert floor["hostId"] == "machine", floor
+      assert floor["lastCommittedEpoch"] == 1, floor
+      assert floor["lastSystem"] == systems["good"], floor
+      # Replaying an older epoch (epoch 1) must be rejected by the daemon!
+      stale_env = client.succeed(
+        f"${updater}/bin/nix-update-remote sign-envelope --key /root/trusted-key "
+        f"--host-id machine --system {systems['good']} --epoch 1 --min-floor 0 --ttl 300"
+      ).strip()
+      client.fail(
+        f"printf 'NIX_UPDATE_REMOTE_1\\nSWITCH\\n{systems['good']}\\nENVELOPE %s\\n' {shlex.quote(stale_env)} | ssh update@machine apply"
+      )
       assert_reachable_and_clean()
       reset_client()
 

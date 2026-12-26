@@ -57,8 +57,9 @@ in
     };
     requireSignedEnvelope = lib.mkOption {
       type = lib.types.bool;
-      default = false;
-      description = "Require a short-lived host-bound SignedClosureEnvelope with monotonic epoch on every SWITCH.";
+      default = !cfg.artifact.enable;
+      defaultText = lib.literalExpression "!config.services.nixUpdateRemote.artifact.enable";
+      description = "Require a short-lived host-bound SignedClosureEnvelope with monotonic epoch on every SWITCH (default on for closure hosts).";
     };
     maxEnvelopeAgeSeconds = lib.mkOption {
       type = lib.types.ints.positive;
@@ -146,7 +147,19 @@ in
             allowWildcard = lib.mkOption { type = lib.types.bool; default = false; };
           };
         });
-        default = [ ];
+        default = lib.optionals config.services.openssh.enable (
+          if (config.services.openssh.listenAddresses or [ ]) != [ ] then
+            map (l: {
+              addr = l.addr;
+              port = if (l.port or null) != null then l.port else builtins.head config.services.openssh.ports;
+              allowWildcard = false;
+            }) config.services.openssh.listenAddresses
+          else
+            lib.concatMap (port: [
+              { addr = "0.0.0.0"; inherit port; allowWildcard = false; }
+            ]) config.services.openssh.ports
+        );
+        defaultText = lib.literalExpression "derived from services.openssh.listenAddresses or explicit ports";
         description = "Explicit (addr, port) SSH listeners verified after switch and rollback (prevents other SSH daemons from masking a missing listener).";
       };
     };

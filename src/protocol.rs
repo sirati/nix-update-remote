@@ -14,6 +14,19 @@ pub fn request(system: &Path) -> String {
     format!("{MAGIC}\nSWITCH\n{}\n", system.display())
 }
 
+pub fn request_with_envelope(
+    system: &Path,
+    envelope: Option<&crate::envelope::SignedClosureEnvelope>,
+) -> Result<String, String> {
+    match envelope {
+        None => Ok(request(system)),
+        Some(env_val) => {
+            let json = serde_json::to_string(env_val).map_err(|e| e.to_string())?;
+            Ok(format!("{MAGIC}\nSWITCH\n{}\nENVELOPE {json}\n", system.display()))
+        }
+    }
+}
+
 pub fn parse_switch_request(
     input: &str,
 ) -> Result<(PathBuf, Option<crate::envelope::SignedClosureEnvelope>), String> {

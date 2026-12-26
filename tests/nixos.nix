@@ -48,6 +48,9 @@ in
       imports = [ ../nix/module.nix ];
       services.nixUpdateRemote = {
         enable = true;
+        # The first half of this test drives raw protocol frames directly without envelopes,
+        # while the second half exercises full envelope-enforced client deployments.
+        requireSignedEnvelope = false;
         authorizedKeysFile = "/run/update-ssh/update";
         trustedPublicKeys = [
           "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
@@ -340,7 +343,10 @@ in
     client.wait_until_succeeds("test -f /root/activation-callback-started", timeout=90)
     machine.succeed("grep -Fx gated /etc/remote-update-generation")
     machine.wait_until_succeeds("test -f /tmp/update-hook-blocked", timeout=90)
-    assert machine.succeed("systemctl show activation-gate.service -p ActiveState --value").strip() == "activating"
+    machine.wait_until_succeeds(
+      'test "$(systemctl show activation-gate.service -p ActiveState --value)" = activating',
+      timeout=30,
+    )
     client.fail("test -f /root/gated-update.status")
     client.succeed("touch /root/activation-callback-finish")
     client.fail("test -f /root/gated-update.status")
