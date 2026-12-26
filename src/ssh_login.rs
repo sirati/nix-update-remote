@@ -30,6 +30,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
             println!("{}", ping(Path::new(protocol::SOCKET), RETRY_LIMIT)?);
             Ok(())
         }
+        [command] if command == "epoch-status" => {
+            println!("{}", epoch_status(Path::new(protocol::SOCKET), RETRY_LIMIT)?);
+            Ok(())
+        }
         [command]
             if env::var("NIX_UPDATE_REMOTE_MODE").as_deref() != Ok("artifact")
                 && (command == "nix-daemon --stdio"
@@ -105,6 +109,20 @@ fn ping(socket: &Path, limit: std::time::Duration) -> Result<String, String> {
             return Err(format!("cannot reach the update broker: {error}"));
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+fn epoch_status(socket: &Path, limit: std::time::Duration) -> Result<String, String> {
+    let req = format!("{}\nEPOCH_STATUS\n", protocol::MAGIC);
+    let (first, mut rest) = send_apply_request(socket, req.as_bytes(), limit)?;
+    let mut trailing = [0];
+    if rest.read(&mut trailing).map_err(|e| e.to_string())? != 0 {
+        return Err("trailing broker response".into());
+    }
+    if let Some(json) = first.strip_prefix("EPOCH_STATUS ") {
+        Ok(json.to_owned())
+    } else {
+        Err(format!("epoch-status rejected: {first}"))
     }
 }
 
@@ -197,7 +215,7 @@ fn checked_apply_request() -> Result<(Vec<u8>, std::path::PathBuf), String> {
         .read_to_end(&mut request)
         .map_err(|error| error.to_string())?;
     let request_text = std::str::from_utf8(&request).map_err(|_| "request is not UTF-8")?;
-    let requested = protocol::parse_request(request_text)?;
+    let (requested, envelope) = protocol::parse_switch_request(request_text)?;
     let system = verify::system(&requested)?;
     let mut stdout = io::stdout();
     stdout
@@ -205,6 +223,30 @@ fn checked_apply_request() -> Result<(Vec<u8>, std::path::PathBuf), String> {
         .and_then(|()| stdout.flush())
         .map_err(|error| error.to_string())?;
     let (static_keys, runtime_keys) = trust_from_environment()?;
+    let require_env = env::var("NIX_UPDATE_REMOTE_REQUIRE_ENVELOPE").as_deref() == Ok("1");
+    if require_env && envelope.is_none() {
+        return Err("SignedClosureEnvelope is required for SWITCH on this host".into());
+    }
+    if let Some(ref env_val) = envelope {
+        let host_id = env::var("NIX_UPDATE_REMOTE_HOST_ID").unwrap_or_default();
+        let mut keys = static_keys.clone();
+        if let Some(path) = runtime_keys.as_deref() {
+            keys.extend(
+                protocol::read_runtime_trusted_keys(path)?
+                    .lines()
+                    .map(str::to_owned),
+            );
+        }
+        crate::envelope::verify_envelope(
+            env_val,
+            &host_id,
+            &system,
+            &keys,
+            None,
+            crate::envelope::now_unix()?,
+            crate::envelope::MAX_ENVELOPE_TTL_SECS,
+        )?;
+    }
     verify::closure(
         Path::new("/run/current-system/sw/bin/nix"),
         &system,

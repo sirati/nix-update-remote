@@ -1,4 +1,5 @@
-use crate::system_host::SystemHost;
+use crate::envelope::{self, SignedClosureEnvelope};
+use crate::system_host::{SshListener, SystemHost};
 use crate::transaction::{self, Events, Outcome};
 use crate::{protocol, verify};
 use std::collections::BTreeSet;
@@ -34,7 +35,11 @@ struct Options {
     /// Where the phase of a transaction in progress is published to the
     /// update account.
     phase_file: PathBuf,
-    ssh_ports: Vec<u16>,
+    status_file: Option<PathBuf>,
+    host_id: String,
+    require_envelope: bool,
+    max_envelope_age_secs: u64,
+    ssh_listeners: Vec<SshListener>,
     health_units: Vec<String>,
     ignored_units: BTreeSet<String>,
     health_settle: Duration,
@@ -55,12 +60,29 @@ impl Options {
             systemctl: self.systemctl.as_deref().ok_or("missing --systemctl")?,
             state_dir: &self.state_dir,
             phase_file: &self.phase_file,
-            ssh_ports: &self.ssh_ports,
+            status_file: self.status_file.as_deref(),
+            ssh_listeners: &self.ssh_listeners,
             health_units: &self.health_units,
             ignored_units: &self.ignored_units,
             settle: self.health_settle,
             health_timeout: self.health_timeout,
         })
+    }
+
+    fn rollback_floor_path(&self) -> PathBuf {
+        self.state_dir.join("rollback-floor.json")
+    }
+
+    fn trusted_keys(&self) -> Result<Vec<String>, String> {
+        let mut keys = self.static_keys.clone();
+        if let Some(path) = self.key_file.as_deref() {
+            keys.extend(
+                protocol::read_runtime_trusted_keys(path)?
+                    .lines()
+                    .map(str::to_owned),
+            );
+        }
+        Ok(keys)
     }
 }
 
@@ -309,9 +331,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut artifact_prepare_args = Vec::new();
     let mut artifact_activate_args = Vec::new();
     let mut systemctl = None;
-    let mut state_dir = PathBuf::from("/var/lib/nix-update-remote");
+    let mut state_dir = PathBuf::from("/persistent/nix-update-remote");
     let phase_file = PathBuf::from(protocol::PHASE_FILE);
-    let mut ssh_ports = Vec::new();
+    let mut status_file: Option<PathBuf> = Some(PathBuf::from(protocol::STATUS_FILE));
+    let mut host_id = String::new();
+    let mut require_envelope = false;
+    let mut max_envelope_age_secs = envelope::MAX_ENVELOPE_TTL_SECS;
+    let mut ssh_listeners = Vec::new();
     let mut health_units = Vec::new();
     let mut ignored_units = BTreeSet::new();
     let mut health_settle = Duration::from_secs(10);
@@ -323,11 +349,26 @@ fn parse(args: &[String]) -> Result<Options, String> {
         match arg.as_str() {
             "--systemctl" => systemctl = Some(next_path(&mut iter, arg)?),
             "--state-dir" => state_dir = next_path(&mut iter, arg)?,
-            "--ssh-port" => ssh_ports.push(
+            "--status-file" => status_file = Some(next_path(&mut iter, arg)?),
+            "--host-id" => host_id = next_value(&mut iter, arg)?,
+            "--require-envelope" => require_envelope = true,
+            "--max-envelope-age-seconds" => {
+                max_envelope_age_secs = next_value(&mut iter, arg)?
+                    .parse()
+                    .map_err(|_| "invalid max envelope age seconds")?;
+                if max_envelope_age_secs == 0 || max_envelope_age_secs > envelope::MAX_ENVELOPE_TTL_SECS {
+                    return Err(format!(
+                        "max envelope age must be in 1..={}",
+                        envelope::MAX_ENVELOPE_TTL_SECS
+                    ));
+                }
+            }
+            "--ssh-port" => ssh_listeners.push(SshListener::port_only(
                 next_value(&mut iter, arg)?
                     .parse()
                     .map_err(|_| "invalid SSH port")?,
-            ),
+            )),
+            "--ssh-listener" => ssh_listeners.push(SshListener::parse_spec(&next_value(&mut iter, arg)?)?),
             "--health-unit" => {
                 let unit = next_value(&mut iter, arg)?;
                 if unit.starts_with('-') || unit.is_empty() || unit.contains(char::is_whitespace) {
@@ -470,7 +511,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
         systemctl,
         state_dir,
         phase_file,
-        ssh_ports,
+        status_file,
+        host_id,
+        require_envelope,
+        max_envelope_age_secs,
+        ssh_listeners,
         health_units,
         ignored_units,
         health_settle,
@@ -505,6 +550,8 @@ enum Reply {
     RollbackFailed(String),
     /// The answer to a probe; nothing changed.
     Pong,
+    /// JSON epoch status response for anti-rollback clients.
+    EpochStatus(String),
 }
 
 fn report_outcome(outcome: &Outcome) -> &'static str {
@@ -550,6 +597,7 @@ fn handle(mut stream: UnixStream, options: &Options, follow: &mut Follow) {
         Reply::Pong => protocol::pong(
             &fs::read_link("/proc/self/exe").unwrap_or_else(|_| PathBuf::from("/proc/self/exe")),
         ),
+        Reply::EpochStatus(json) => format!("EPOCH_STATUS {json}\n"),
     };
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.shutdown(std::net::Shutdown::Write);
@@ -735,11 +783,38 @@ fn apply_request(stream: &mut UnixStream, options: &Options) -> (Reply, bool) {
         Ok("SWITCH") if options.artifact_prepare.is_none() => (apply_switch(stream, options), true),
         // The peer check above already passed: that is what a probe proves.
         Ok("PING") => (Reply::Pong, false),
+        Ok("EPOCH_STATUS") => (apply_epoch_status(options), false),
         Ok(_) => (Reply::Rejected("operation is disabled for this backend".into()), false),
     }
 }
 
-fn verified_switch_request(stream: &mut UnixStream, options: &Options) -> Result<PathBuf, String> {
+fn apply_epoch_status(options: &Options) -> Reply {
+    let floor = match envelope::read_floor(&options.rollback_floor_path(), &options.host_id) {
+        Ok(f) => f,
+        Err(error) => return Reply::Rejected(error),
+    };
+    let clock_unix = match envelope::now_unix() {
+        Ok(t) => t,
+        Err(error) => return Reply::Rejected(error),
+    };
+    let current = fs::read_link("/run/current-system").ok();
+    let payload = serde_json::json!({
+        "hostId": floor.host_id,
+        "lastCommittedEpoch": floor.last_committed_epoch,
+        "minEpoch": floor.min_epoch,
+        "currentSystem": current,
+        "clockUnix": clock_unix,
+    });
+    match serde_json::to_string(&payload) {
+        Ok(json) => Reply::EpochStatus(json),
+        Err(error) => Reply::Rejected(error.to_string()),
+    }
+}
+
+fn verified_switch_request(
+    stream: &mut UnixStream,
+    options: &Options,
+) -> Result<(PathBuf, Option<SignedClosureEnvelope>), String> {
     let mut bytes = Vec::new();
     (&mut *stream)
         .take(protocol::MAX_REQUEST)
@@ -747,23 +822,40 @@ fn verified_switch_request(stream: &mut UnixStream, options: &Options) -> Result
         .map_err(|e| e.to_string())?;
     authenticate_peer(stream, options.update_uid)?;
     let tail = String::from_utf8(bytes).map_err(|_| "request is not UTF-8")?;
-    let requested = protocol::parse_request(&format!("{}\nSWITCH\n{tail}", protocol::MAGIC))?;
+    let (requested, envelope) =
+        protocol::parse_switch_request(&format!("{}\nSWITCH\n{tail}", protocol::MAGIC))?;
     StreamEvents(stream).stage(transaction::Stage::Verifying);
     let resolved = verify::system(&requested)?;
+    if options.require_envelope && envelope.is_none() {
+        return Err("SignedClosureEnvelope is required for SWITCH on this host".into());
+    }
+    if let Some(ref env_val) = envelope {
+        let keys = options.trusted_keys()?;
+        let floor = envelope::read_floor(&options.rollback_floor_path(), &options.host_id)?;
+        envelope::verify_envelope(
+            env_val,
+            &options.host_id,
+            &resolved,
+            &keys,
+            Some(&floor),
+            envelope::now_unix()?,
+            options.max_envelope_age_secs,
+        )?;
+    }
     verify::closure(
         &options.nix,
         &resolved,
         &options.static_keys,
         options.key_file.as_deref(),
     )?;
-    Ok(resolved)
+    Ok((resolved, envelope))
 }
 
 fn apply_switch(stream: &mut UnixStream, options: &Options) -> Reply {
     // Verification precedes every change: a closure that fails it leaves
     // the profile, the bootloader and the running system untouched.
-    let resolved = match verified_switch_request(stream, options) {
-        Ok(resolved) => resolved,
+    let (resolved, envelope) = match verified_switch_request(stream, options) {
+        Ok(pair) => pair,
         Err(error) => return Reply::Rejected(error),
     };
     let mut host = match options.host() {
@@ -775,6 +867,16 @@ fn apply_switch(stream: &mut UnixStream, options: &Options) -> Reply {
     let (result, reply) = match outcome {
         Err(error) => ("failure", Reply::Rejected(error)),
         Ok(outcome) => {
+            if matches!(outcome, Outcome::Committed { .. })
+                && let Some(ref env_val) = envelope
+                && let Err(error) = envelope::commit_floor(
+                    &options.rollback_floor_path(),
+                    &options.host_id,
+                    env_val,
+                )
+            {
+                eprintln!("nix-update-remote: failed to advance rollback floor: {error}");
+            }
             let result = report_outcome(&outcome);
             (result, match outcome {
                 Outcome::Committed { .. } => Reply::Switched(resolved.clone(), false),

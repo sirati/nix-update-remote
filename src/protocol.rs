@@ -7,29 +7,48 @@ pub const SOCKET: &str = "/run/nix-update-remote/control.sock";
 /// The phase of the transaction in progress, the only part of the root-only
 /// journal the update account reads; absent while none is.
 pub const PHASE_FILE: &str = "/run/nix-update-remote/transaction-phase";
-pub const MAX_REQUEST: u64 = 4096;
+pub const STATUS_FILE: &str = "/run/nix-update-remote/status.json";
+pub const MAX_REQUEST: u64 = 16384;
 
 pub fn request(system: &Path) -> String {
     format!("{MAGIC}\nSWITCH\n{}\n", system.display())
 }
 
-pub fn parse_request(input: &str) -> Result<PathBuf, String> {
+pub fn parse_switch_request(
+    input: &str,
+) -> Result<(PathBuf, Option<crate::envelope::SignedClosureEnvelope>), String> {
     let mut lines = input.lines();
     if lines.next() != Some(MAGIC) || lines.next() != Some("SWITCH") {
         return Err("invalid protocol header".into());
     }
     let path = lines.next().ok_or("missing system path")?;
-    if lines.next().is_some() || !path.starts_with("/nix/store/") {
-        return Err("invalid system path".into());
-    }
-    if path.contains("..")
+    let envelope = match lines.next() {
+        None => None,
+        Some(line) => {
+            let json = line
+                .strip_prefix("ENVELOPE ")
+                .ok_or("unexpected extra line in SWITCH request")?;
+            let parsed: crate::envelope::SignedClosureEnvelope = serde_json::from_str(json)
+                .map_err(|e| format!("invalid SignedClosureEnvelope JSON: {e}"))?;
+            if lines.next().is_some() {
+                return Err("trailing data after ENVELOPE line".into());
+            }
+            Some(parsed)
+        }
+    };
+    if !path.starts_with("/nix/store/")
+        || path.contains("..")
         || path
             .bytes()
             .any(|byte| !(byte.is_ascii_alphanumeric() || b"/+._?=-".contains(&byte)))
     {
         return Err("invalid system path".into());
     }
-    Ok(PathBuf::from(path))
+    Ok((PathBuf::from(path), envelope))
+}
+
+pub fn parse_request(input: &str) -> Result<PathBuf, String> {
+    parse_switch_request(input).map(|(path, _)| path)
 }
 
 pub fn read_runtime_trusted_keys(path: &Path) -> Result<String, String> {

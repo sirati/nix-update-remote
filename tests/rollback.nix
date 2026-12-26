@@ -14,11 +14,16 @@ let
   hook = fixture "update-hook-fixture" ./hook.rs "";
   boot = fixture "boot-fixture" ./boot.rs "";
   failingBoot = fixture "boot-fixture" ./boot.rs "--cfg failing_install";
-  # The same updater under another store path: a system whose update login
-  # is another binary than the one the daemon started with.
+  # The same updater under another store path and distinct content hash (so
+  # auto-optimise-store cannot hardlink it back to the original inode): a system
+  # whose update login is another binary than the one the daemon started with.
   skewedUpdater = pkgs.runCommand "nix-update-remote-skewed" { meta.mainProgram = "nix-update-remote"; } ''
     mkdir -p $out/bin
-    cp ${updater}/bin/nix-update-remote $out/bin/
+    cp ${updater}/bin/nix-update-remote $out/bin/nix-update-remote
+    chmod +w $out/bin/nix-update-remote
+    printf '\0nix-update-remote-skewed-fixture\0' >> $out/bin/nix-update-remote
+    chmod 0555 $out/bin/nix-update-remote
+    ($out/bin/nix-update-remote --help 2>&1 || true) | grep -q 'nix-update-remote: usage'
   '';
   generation = name: { environment.etc."rollback-generation".text = name; };
   # Specialisations inherit the base text; theirs replaces it.
@@ -174,7 +179,7 @@ in
     def assert_reachable_and_clean():
       client.succeed("nix --extra-experimental-features nix-command store ping --store ssh-ng://update@machine")
       machine.succeed("systemctl is-active sshd.socket || systemctl is-active sshd.service")
-      machine.succeed("test ! -e /var/lib/nix-update-remote/transaction.json")
+      machine.succeed("test ! -e /persistent/nix-update-remote/tx.json")
       failed = machine.succeed("systemctl list-units --failed --plain --no-legend | cut -d' ' -f1").split()
       assert failed == ["already-broken.service"], failed
 
@@ -264,10 +269,10 @@ in
       client.succeed(f"(set +e; {deploy('stuck')} > /root/stuck.log 2>&1; echo $? > /root/stuck.status) > /dev/null 2>&1 < /dev/null &")
       machine.wait_until_succeeds(f"test $(readlink /run/current-system) = {systems['stuck']}", timeout=120)
       machine.wait_until_succeeds("test $(systemctl show stuck-gate.service -p ActiveState --value) = activating")
-      machine.succeed("test -e /var/lib/nix-update-remote/transaction.json")
+      machine.succeed("test -e /persistent/nix-update-remote/tx.json")
       machine.succeed("systemctl restart nix-update-remote.service")
       machine.wait_until_succeeds(f"test $(readlink /run/current-system) = {good['current']}", timeout=180)
-      machine.wait_until_succeeds("test ! -e /var/lib/nix-update-remote/transaction.json", timeout=180)
+      machine.wait_until_succeeds("test ! -e /persistent/nix-update-remote/tx.json", timeout=180)
       try:
         client.wait_until_succeeds("test -e /root/stuck.status", timeout=120)
       finally:
@@ -295,7 +300,7 @@ in
       client.succeed(f"pkill -KILL -s {sid}")
       client.wait_until_succeeds(f"! pgrep -s {sid}")
       machine.succeed("touch /run/slow-gate-ready")
-      machine.wait_until_succeeds("test ! -e /var/lib/nix-update-remote/transaction.json", timeout=180)
+      machine.wait_until_succeeds("test ! -e /persistent/nix-update-remote/tx.json", timeout=180)
       slow = state()
       assert slow["current"] == systems["slow"] and slow["boot"] == systems["slow"], slow
       assert machine.succeed("readlink -f /nix/var/nix/profiles/system").strip() == systems["slow"]

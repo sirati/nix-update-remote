@@ -40,6 +40,34 @@ pub fn held(lock: &Path) -> Result<bool, String> {
     held_by(lock, || std::fs::read_to_string("/proc/locks").map_err(|e| format!("/proc/locks: {e}")))
 }
 
+/// Superblock `major:minor` from `/proc/self/mountinfo` for the mount holding
+/// `lock`. On Btrfs subvolumes `stat(2)` reports the subvolume's anonymous
+/// `st_dev` while `/proc/locks` reports `inode->i_sb->s_dev`, which matches
+/// `mountinfo` field 3. Opening with `O_PATH` takes no lock and needs no read
+/// permission on the file.
+fn superblock_dev(lock: &Path) -> Option<(u32, u32)> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::os::fd::AsRawFd;
+
+    let fd = open(lock, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).ok()?;
+    let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).ok()?;
+    let mnt_id = fdinfo.lines().find_map(|line| {
+        let rest = line.strip_prefix("mnt_id:")?;
+        rest.trim().parse::<u64>().ok()
+    })?;
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    mountinfo.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let id: u64 = fields.next()?.parse().ok()?;
+        if id != mnt_id {
+            return None;
+        }
+        let _parent = fields.next()?;
+        let (maj, min) = fields.next()?.split_once(':')?;
+        Some((maj.parse().ok()?, min.parse().ok()?))
+    })
+}
+
 fn held_by(lock: &Path, mut locks: impl FnMut() -> Result<String, String>) -> Result<bool, String> {
     let stat = match rustix::fs::stat(lock) {
         Ok(stat) => stat,
@@ -47,8 +75,12 @@ fn held_by(lock: &Path, mut locks: impl FnMut() -> Result<String, String>) -> Re
         Err(error) => return Err(format!("{}: {error}", lock.display())),
     };
     let (major, minor) = (rustix::fs::major(stat.st_dev), rustix::fs::minor(stat.st_dev));
+    let sb_dev = superblock_dev(lock);
     for _ in 0..RELEASED_AFTER_MISSES {
-        if held_in(&locks()?, major, minor, stat.st_ino) {
+        let text = locks()?;
+        if held_in(&text, major, minor, stat.st_ino)
+            || sb_dev.is_some_and(|(sm, sn)| held_in(&text, sm, sn, stat.st_ino))
+        {
             return Ok(true);
         }
     }

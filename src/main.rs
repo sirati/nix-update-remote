@@ -3,6 +3,7 @@
 mod cancellation;
 mod artifact;
 mod artifact_client;
+mod envelope;
 mod external_signing;
 mod authorized_keys;
 mod client;
@@ -42,6 +43,7 @@ fn run() -> Result<(), String> {
         Some("prepare-erofs") => artifact::prepare(&args[1..]),
         Some("activate-erofs") => artifact::activate(&args[1..]),
         Some("keygen") => keygen::generate(&args[1..]),
+        Some("sign-envelope") => envelope::sign_cli(&args[1..]),
         Some("configured-deploy") => configured_client::deploy(&args[1..]),
         Some("deploy") => client::deploy(&args[1..]),
         Some("daemon") => daemon::run(&args[1..]),

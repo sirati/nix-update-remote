@@ -15,6 +15,13 @@ let
   runtimeKeysEnv = lib.optionalString (cfg.trustedPublicKeysFile != null) (
     "NIX_UPDATE_REMOTE_RUNTIME_KEYS=${cfg.trustedPublicKeysFile}"
   );
+  formatListener = l:
+    let
+      addr =
+        if lib.hasInfix ":" l.addr && !(lib.hasPrefix "[" l.addr)
+        then "[${l.addr}]"
+        else l.addr;
+    in "${addr}:${toString l.port}${lib.optionalString l.allowWildcard ":wildcard"}";
 in
 {
   options.services.nixUpdateRemote = {
@@ -31,6 +38,37 @@ in
     uid = lib.mkOption {
       type = lib.types.int;
       default = 2990;
+    };
+    hostId = lib.mkOption {
+      type = lib.types.str;
+      default = config.networking.hostName;
+      description = "Host identifier bound into SignedClosureEnvelope anti-rollback verification.";
+    };
+    stateDir = lib.mkOption {
+      type = lib.types.str;
+      default = "/persistent/nix-update-remote";
+      description = "Persistent root-owned state directory for tx.json and rollback-floor.json.";
+    };
+    statusFile = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/nix-update-remote/status.json";
+      readOnly = true;
+      description = "Public tmpfs JSON status file reporting active transaction phase.";
+    };
+    requireSignedEnvelope = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Require a short-lived host-bound SignedClosureEnvelope with monotonic epoch on every SWITCH.";
+    };
+    maxEnvelopeAgeSeconds = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 7200;
+      description = "Maximum permitted lifetime (seconds) for a SignedClosureEnvelope.";
+    };
+    disableLocalBuilds = lib.mkOption {
+      type = lib.types.bool;
+      default = !cfg.artifact.enable;
+      description = "Set nix.settings.max-jobs = 0 on non-builder closure hosts to prevent local builds.";
     };
     authorizedKeysFile = lib.mkOption {
       type = lib.types.str;
@@ -99,6 +137,17 @@ in
         default = lib.optionals config.services.openssh.enable config.services.openssh.ports;
         defaultText = lib.literalExpression "config.services.openssh.ports when OpenSSH is enabled";
         description = "Ports on which sshd must listen after a switch and after a rollback.";
+      };
+      sshListeners = lib.mkOption {
+        type = lib.types.listOf (lib.types.submodule {
+          options = {
+            addr = lib.mkOption { type = lib.types.str; };
+            port = lib.mkOption { type = lib.types.port; };
+            allowWildcard = lib.mkOption { type = lib.types.bool; default = false; };
+          };
+        });
+        default = [ ];
+        description = "Explicit (addr, port) SSH listeners verified after switch and rollback (prevents other SSH daemons from masking a missing listener).";
       };
     };
     commitUnits = lib.mkOption {
@@ -210,6 +259,10 @@ in
         message = "nix-update-remote.service must keep /boot writable: no ProtectSystem, PrivateMounts, ReadOnlyPaths or InaccessiblePaths.";
       }
       {
+        assertion = lib.hasPrefix "/" cfg.stateDir && !(lib.hasPrefix "/nix/store" cfg.stateDir);
+        message = "services.nixUpdateRemote.stateDir must be an absolute mutable path outside /nix/store.";
+      }
+      {
         assertion = cfg.hookUid > 0 && cfg.hookGid > 0;
         message = "remoteUpdate hooks must run with non-root UID and GID.";
       }
@@ -250,7 +303,7 @@ in
         AuthenticationMethods publickey
         PasswordAuthentication no
         KbdInteractiveAuthentication no
-        SetEnv NIX_UPDATE_REMOTE_MODE=${if cfg.artifact.enable then "artifact" else "closure"} NIX_UPDATE_REMOTE_STATIC_KEYS=${staticKeysEnv} ${runtimeKeysEnv}
+        SetEnv NIX_UPDATE_REMOTE_MODE=${if cfg.artifact.enable then "artifact" else "closure"} NIX_UPDATE_REMOTE_STATIC_KEYS=${staticKeysEnv} NIX_UPDATE_REMOTE_HOST_ID=${cfg.hostId} NIX_UPDATE_REMOTE_REQUIRE_ENVELOPE=${if cfg.requireSignedEnvelope then "1" else "0"} ${runtimeKeysEnv}
         DisableForwarding yes
         PermitTTY no
         PermitUserRC no
@@ -258,6 +311,7 @@ in
       Match all
     '';
     nix.settings.trusted-public-keys = cfg.trustedPublicKeys;
+    nix.settings.max-jobs = lib.mkIf cfg.disableLocalBuilds (lib.mkDefault 0);
 
     systemd.services.nix-update-remote = {
       description = "Verified NixOS remote switch broker";
@@ -273,9 +327,6 @@ in
         Group = cfg.user;
         UMask = "0007";
         Restart = "on-failure";
-        # The journal of an unfinished switch; the next start rolls it back.
-        StateDirectory = "nix-update-remote";
-        StateDirectoryMode = "0700";
         ExecStart = lib.escapeShellArgs (
           [
             updaterExe
@@ -286,9 +337,12 @@ in
             "${pkgs.nix}/bin/nix-env"
             "--update-uid"
             (toString cfg.uid)
+            "--host-id" cfg.hostId
             "--report-queue" cfg.reportQueue
             "--systemctl" "${config.systemd.package}/bin/systemctl"
-            "--state-dir" "/var/lib/nix-update-remote"
+            "--state-dir" cfg.stateDir
+            "--status-file" cfg.statusFile
+            "--max-envelope-age-seconds" (toString cfg.maxEnvelopeAgeSeconds)
             "--health-settle-seconds" (toString cfg.health.settleSeconds)
             "--health-timeout-seconds" (toString cfg.health.timeoutSeconds)
             "--restart-command" "${pkgs.systemd}/bin/systemctl"
@@ -296,6 +350,7 @@ in
             "--restart-arg" "--no-block"
             "--restart-arg" "nix-update-remote.service"
           ]
+          ++ lib.optional cfg.requireSignedEnvelope "--require-envelope"
           ++ lib.optionals cfg.artifact.enable (
             [ "--artifact-prepare" updaterExe "--artifact-activate" updaterExe "--reboot-command" "${pkgs.systemd}/bin/systemctl" ]
             ++ lib.concatMap (arg: [ "--artifact-prepare-arg" arg ]) ([ "prepare-erofs" ] ++ artifactArgs)
@@ -305,7 +360,10 @@ in
           ++ lib.concatMap (unit: [ "--ignore-failed-unit" unit ]) cfg.health.ignoredUnits
           ++ lib.concatMap (unit: [ "--commit-unit" unit ]) cfg.commitUnits
           ++ lib.optionals (cfg.commitUnits != [ ]) [ "--commit-units-pending" cfg.commitUnitsPendingFile ]
-          ++ lib.concatMap (port: [ "--ssh-port" (toString port) ]) cfg.health.sshPorts
+          ++ (if cfg.health.sshListeners != [ ] then
+            lib.concatMap (l: [ "--ssh-listener" (formatListener l) ]) cfg.health.sshListeners
+          else
+            lib.concatMap (port: [ "--ssh-port" (toString port) ]) cfg.health.sshPorts)
           ++ lib.concatMap (key: [ "--trusted-key" key ]) cfg.trustedPublicKeys
           ++ lib.optionals (cfg.trustedPublicKeysFile != null) [
             "--trusted-key-file"
@@ -381,6 +439,7 @@ in
     };
     systemd.tmpfiles.rules = [
       "d ${builtins.dirOf cfg.authorizedKeysFile} 0700 root root - -"
+      "d ${cfg.stateDir} 0700 root root - -"
       "d ${cfg.reportQueue} 0700 root root - -"
       "d /run/nix-update-remote 2750 root ${cfg.user} - -"
     ] ++ lib.optionals cfg.artifact.enable [

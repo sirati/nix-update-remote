@@ -226,8 +226,8 @@ impl Host for FakeHost {
             self.units.insert(unit, (true, "failed".into()));
         }
     }
-    fn ssh_missing(&self) -> Result<Vec<u16>, String> {
-        Ok(if self.current_def().sshd { vec![] } else { vec![22] })
+    fn ssh_missing(&self) -> Result<Vec<String>, String> {
+        Ok(if self.current_def().sshd { vec![] } else { vec!["22".into()] })
     }
     fn write_journal(&mut self, journal: &Journal) -> Result<(), String> {
         if self.journal_write_fails {

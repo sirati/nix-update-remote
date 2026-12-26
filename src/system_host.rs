@@ -4,10 +4,130 @@ use crate::transaction::{Action, Events, Host, Journal, UnitState};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::{OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshListener {
+    pub addr: Option<IpAddr>,
+    pub port: u16,
+    pub allow_wildcard: bool,
+}
+
+impl SshListener {
+    pub fn port_only(port: u16) -> Self {
+        Self {
+            addr: None,
+            port,
+            allow_wildcard: true,
+        }
+    }
+
+    /// Parses `<port>`, `<ipv4>:<port>`, `[<ipv6>]:<port>`, or `<addr>:<port>:wildcard`.
+    pub fn parse_spec(spec: &str) -> Result<Self, String> {
+        let (addr_port, allow_wildcard) = match spec.strip_suffix(":wildcard") {
+            Some(prefix) => (prefix, true),
+            None => (spec, false),
+        };
+        if let Ok(port) = addr_port.parse::<u16>() {
+            return Ok(Self::port_only(port));
+        }
+        let (raw_addr, raw_port) = if let Some(rest) = addr_port.strip_prefix('[') {
+            let (ip, after) = rest
+                .split_once("]:")
+                .ok_or_else(|| format!("invalid IPv6 SSH listener '{spec}'"))?;
+            (ip, after)
+        } else {
+            addr_port
+                .rsplit_once(':')
+                .ok_or_else(|| format!("invalid SSH listener '{spec}'"))?
+        };
+        let port: u16 = raw_port
+            .parse()
+            .map_err(|_| format!("invalid port in SSH listener '{spec}'"))?;
+        let addr: IpAddr = raw_addr
+            .parse()
+            .map_err(|_| format!("invalid IP address in SSH listener '{spec}'"))?;
+        Ok(Self {
+            addr: Some(addr),
+            port,
+            allow_wildcard,
+        })
+    }
+
+    pub fn display_endpoint(&self) -> String {
+        match self.addr {
+            None => self.port.to_string(),
+            Some(IpAddr::V4(v4)) => format!("{v4}:{}", self.port),
+            Some(IpAddr::V6(v6)) => format!("[{v6}]:{}", self.port),
+        }
+    }
+
+    pub fn satisfied_by(&self, endpoints: &BTreeSet<(IpAddr, u16)>) -> bool {
+        match self.addr {
+            None => endpoints.iter().any(|(_, port)| *port == self.port),
+            Some(target) => {
+                if endpoints.contains(&(target, self.port)) {
+                    return true;
+                }
+                if !self.allow_wildcard {
+                    return false;
+                }
+                match target {
+                    IpAddr::V4(_) => {
+                        endpoints.contains(&(IpAddr::V4(Ipv4Addr::UNSPECIFIED), self.port))
+                            || endpoints.contains(&(IpAddr::V6(Ipv6Addr::UNSPECIFIED), self.port))
+                    }
+                    IpAddr::V6(_) => {
+                        endpoints.contains(&(IpAddr::V6(Ipv6Addr::UNSPECIFIED), self.port))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Parses `(local_ip, local_port)` pairs in LISTEN (`0A`) state from `/proc/net/tcp` or `/proc/net/tcp6`.
+pub fn listening_endpoints(table: &str, is_v6: bool) -> BTreeSet<(IpAddr, u16)> {
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let local = fields.nth(1)?;
+            let state = fields.nth(1)?;
+            if state != "0A" {
+                return None;
+            }
+            let (hex_ip, hex_port) = local.rsplit_once(':')?;
+            let port = u16::from_str_radix(hex_port, 16).ok()?;
+            let ip = if is_v6 {
+                if hex_ip.len() != 32 {
+                    return None;
+                }
+                let mut octets = [0u8; 16];
+                for word_idx in 0..4 {
+                    let start = word_idx * 8;
+                    let word = u32::from_str_radix(&hex_ip[start..start + 8], 16).ok()?;
+                    // /proc/net/tcp6 prints each 32-bit word in host byte order (little-endian on x86_64/aarch64).
+                    let bytes = word.to_ne_bytes();
+                    octets[word_idx * 4..word_idx * 4 + 4].copy_from_slice(&bytes);
+                }
+                IpAddr::V6(Ipv6Addr::from(octets))
+            } else {
+                if hex_ip.len() != 8 {
+                    return None;
+                }
+                let word = u32::from_str_radix(hex_ip, 16).ok()?;
+                IpAddr::V4(Ipv4Addr::from(word.to_ne_bytes()))
+            };
+            Some((ip, port))
+        })
+        .collect()
+}
 
 const KEEPALIVE: Duration = Duration::from_secs(20);
 const SWITCH_LOCK: &str = "/run/nixos/switch-to-configuration.lock";
@@ -49,7 +169,9 @@ pub struct SystemHost<'a> {
     pub state_dir: &'a Path,
     /// Where the journal's phase is published to the update account.
     pub phase_file: &'a Path,
-    pub ssh_ports: &'a [u16],
+    /// Where structured tmpfs transaction status JSON is published.
+    pub status_file: Option<&'a Path>,
+    pub ssh_listeners: &'a [SshListener],
     pub health_units: &'a [String],
     /// Units whose failure never counts against an update: checks of
     /// outcomes a rollback cannot change. They report on their own.
@@ -60,13 +182,63 @@ pub struct SystemHost<'a> {
 
 impl SystemHost<'_> {
     fn journal_path(&self) -> PathBuf {
+        self.state_dir.join("tx.json")
+    }
+
+    fn legacy_journal_path(&self) -> PathBuf {
         self.state_dir.join("transaction.json")
     }
 
-    /// Makes the published phase match the journal again, after a daemon
-    /// that stopped between the two.
+    /// Makes the published phase and status match the journal again, after a
+    /// daemon that stopped between the two.
     pub fn republish_phase(&self) -> Result<(), String> {
-        self.publish_phase(self.read_journal()?.map(|journal| journal.phase))
+        let journal = self.read_journal()?;
+        self.publish_status(journal.as_ref())?;
+        self.publish_phase(journal.map(|j| j.phase))
+    }
+
+    fn publish_status(&self, journal: Option<&Journal>) -> Result<(), String> {
+        let Some(status_file) = self.status_file else {
+            return Ok(());
+        };
+        let boot_id = self.boot_id().unwrap_or_default();
+        let now_boottime = boottime_secs();
+        let (state, target_system, deadline_boottime_secs) = match journal {
+            None => ("idle", None, None),
+            Some(j) => (
+                match j.phase {
+                    crate::transaction::Phase::Activating => "activating",
+                    crate::transaction::Phase::Committing => "committing",
+                },
+                Some(j.new_system.clone()),
+                Some(now_boottime.saturating_add(self.health_timeout.as_secs().max(300))),
+            ),
+        };
+        let payload = serde_json::json!({
+            "schemaVersion": 1,
+            "bootId": boot_id,
+            "state": state,
+            "targetSystem": target_system,
+            "updatedAtBoottimeSecs": now_boottime,
+            "deadlineBoottimeSecs": deadline_boottime_secs,
+        });
+        let temporary = status_file.with_extension("json.new");
+        let error = |e: std::io::Error| {
+            format!("publishing update status in {}: {e}", status_file.display())
+        };
+        if let Some(parent) = status_file.parent() {
+            fs::create_dir_all(parent).map_err(error)?;
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .open(&temporary)
+            .map_err(error)?;
+        let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+        file.write_all(&bytes).map_err(error)?;
+        fs::rename(&temporary, status_file).map_err(error)
     }
 
     /// Publishes the phase of the journal, and nothing else of it, to the
@@ -410,21 +582,21 @@ impl Host for SystemHost<'_> {
         events.waiting("checking the system health");
     }
 
-    fn ssh_missing(&self) -> Result<Vec<u16>, String> {
-        if self.ssh_ports.is_empty() {
+    fn ssh_missing(&self) -> Result<Vec<String>, String> {
+        if self.ssh_listeners.is_empty() {
             return Ok(Vec::new());
         }
-        let mut listening = BTreeSet::new();
-        for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let mut endpoints = BTreeSet::new();
+        for (table, is_v6) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true)] {
             if let Ok(text) = fs::read_to_string(table) {
-                listening.extend(listening_ports(&text));
+                endpoints.extend(listening_endpoints(&text, is_v6));
             }
         }
         Ok(self
-            .ssh_ports
+            .ssh_listeners
             .iter()
-            .copied()
-            .filter(|port| !listening.contains(port))
+            .filter(|listener| !listener.satisfied_by(&endpoints))
+            .map(SshListener::display_endpoint)
             .collect())
     }
 
@@ -446,32 +618,87 @@ impl Host for SystemHost<'_> {
         fs::File::open(self.state_dir)
             .and_then(|dir| dir.sync_all())
             .map_err(|e| e.to_string())?;
+        self.publish_status(Some(journal))?;
         self.publish_phase(Some(journal.phase))
     }
 
     fn read_journal(&self) -> Result<Option<Journal>, String> {
-        match fs::read(self.journal_path()) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| e.to_string()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.to_string()),
+        for candidate in [self.journal_path(), self.legacy_journal_path()] {
+            match fs::read(&candidate) {
+                Ok(bytes) => {
+                    return serde_json::from_slice(&bytes)
+                        .map(Some)
+                        .map_err(|e| e.to_string());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.to_string()),
+            }
         }
+        Ok(None)
     }
 
     fn clear_journal(&mut self) -> Result<(), String> {
-        match fs::remove_file(self.journal_path()) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
-            _ => fs::File::open(self.state_dir)
-                .and_then(|dir| dir.sync_all())
-                .or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
-                .map_err(|e| e.to_string())
-                .and_then(|()| self.publish_phase(None)),
+        for candidate in [self.journal_path(), self.legacy_journal_path()] {
+            match fs::remove_file(&candidate) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.to_string());
+                }
+                _ => {}
+            }
         }
+        fs::File::open(self.state_dir)
+            .and_then(|dir| dir.sync_all())
+            .or_else(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            })
+            .map_err(|e| e.to_string())
+            .and_then(|()| self.publish_status(None))
+            .and_then(|()| self.publish_phase(None))
     }
+}
+
+fn boottime_secs() -> u64 {
+    fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.split('.').next()?.parse::<u64>().ok())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_listener_matches_exact_addr_and_port_without_masking() {
+        // 192.0.2.1 -> 010200C0 (little-endian), 127.0.0.1 -> 0100007F
+        let table4 = "  sl  local_address rem_address   st tx_queue rx_queue\n\
+           0: 010200C0:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000\n\
+           1: 0100007F:0016 00000000:0000 01 00000000:00000000 00:00000000 00000000\n";
+        // 2001:db8::1 -> words 20010db8 00000000 00000000 00000001 -> little-endian hex B80D0120 00000000 00000000 01000000
+        let table6 = "  sl  local_address                         remote_address                        st\n\
+           0: B80D0120000000000000000001000000:0016 00000000000000000000000000000000:0000 0A 0\n\
+           1: 00000000000000000000000000000000:08AE 00000000000000000000000000000000:0000 0A 0\n";
+        let mut endpoints = listening_endpoints(table4, false);
+        endpoints.extend(listening_endpoints(table6, true));
+
+        let exact_v4 = SshListener::parse_spec("192.0.2.1:22").unwrap();
+        let other_v4 = SshListener::parse_spec("127.0.0.1:22").unwrap();
+        let exact_v6 = SshListener::parse_spec("[2001:db8::1]:22").unwrap();
+        let other_v6 = SshListener::parse_spec("[2001:db8::2]:22").unwrap();
+        let strict_wildcard = SshListener::parse_spec("[2001:db8::2]:2222").unwrap();
+        let allow_wildcard = SshListener::parse_spec("[2001:db8::2]:2222:wildcard").unwrap();
+
+        assert!(exact_v4.satisfied_by(&endpoints));
+        assert!(!other_v4.satisfied_by(&endpoints));
+        assert!(exact_v6.satisfied_by(&endpoints));
+        assert!(!other_v6.satisfied_by(&endpoints));
+        assert!(!strict_wildcard.satisfied_by(&endpoints));
+        assert!(allow_wildcard.satisfied_by(&endpoints));
+    }
 
     #[test]
     fn ignored_units_never_count_as_failed() {
@@ -520,7 +747,8 @@ mod tests {
             systemctl: Path::new("/nonexistent"),
             state_dir: &state,
             phase_file: &directory.join("transaction-phase"),
-            ssh_ports: &[],
+            status_file: Some(&directory.join("status.json")),
+            ssh_listeners: &[],
             health_units: &[],
             ignored_units: &BTreeSet::new(),
             settle: Duration::ZERO,
@@ -544,7 +772,10 @@ mod tests {
         assert_eq!(fs::read_to_string(&phase).unwrap(), "committing\n");
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(&phase).unwrap().permissions().mode() & 0o777, 0o640);
-        assert_eq!(fs::metadata(state.join("transaction.json")).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(fs::metadata(state.join("tx.json")).unwrap().permissions().mode() & 0o077, 0);
+        let status_val: serde_json::Value =
+            serde_json::from_slice(&fs::read(directory.join("status.json")).unwrap()).unwrap();
+        assert_eq!(status_val["state"], "committing");
         fs::remove_file(&phase).unwrap();
         host.republish_phase().unwrap();
         assert_eq!(fs::read_to_string(&phase).unwrap(), "committing\n", "a lost phase is published again");

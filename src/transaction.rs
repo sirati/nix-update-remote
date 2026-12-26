@@ -120,8 +120,8 @@ pub trait Host {
     ) -> Result<(), String>;
     /// Gives units that fail shortly after their start time to do so.
     fn settle(&mut self, events: &mut dyn Events);
-    /// SSH ports that are configured but not listening.
-    fn ssh_missing(&self) -> Result<Vec<u16>, String>;
+    /// SSH listeners that are configured but not listening.
+    fn ssh_missing(&self) -> Result<Vec<String>, String>;
     fn write_journal(&mut self, journal: &Journal) -> Result<(), String>;
     fn read_journal(&self) -> Result<Option<Journal>, String>;
     fn clear_journal(&mut self) -> Result<(), String>;

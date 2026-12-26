@@ -56,6 +56,44 @@
             assert fires { ReadOnlyPaths = [ "/boot" ]; };
             assert !(fires { });
             nixpkgs.legacyPackages.x86_64-linux.runCommand "boot-writable-guard" { } "touch $out";
+        v2-module-guards =
+          let
+            lib = nixpkgs.lib;
+            evalHost = extra: (lib.nixosSystem {
+              system = "x86_64-linux";
+              modules = [ self.nixosModules.default {
+                services.nixUpdateRemote = {
+                  enable = true;
+                  trustedPublicKeys = [ "test:AAAA" ];
+                  health.sshListeners = [
+                    { addr = "192.0.2.10"; port = 22; }
+                    { addr = "2001:db8::10"; port = 2222; allowWildcard = true; }
+                  ];
+                };
+                boot.loader.grub.enable = false;
+                fileSystems."/" = { device = "none"; fsType = "tmpfs"; };
+                system.stateVersion = "26.05";
+              } extra ];
+            }).config;
+            closureHost = evalHost { };
+            artifactHost = evalHost {
+              services.nixUpdateRemote.artifact = {
+                enable = true;
+                verifier = "/nix/store/00000000000000000000000000000000-verifier/bin/verify";
+              };
+            };
+            execStart = closureHost.systemd.services.nix-update-remote.serviceConfig.ExecStart;
+          in
+            assert closureHost.nix.settings.max-jobs == 0;
+            assert (artifactHost.nix.settings.max-jobs or null) != 0;
+            assert closureHost.services.nixUpdateRemote.stateDir == "/persistent/nix-update-remote";
+            assert closureHost.services.nixUpdateRemote.statusFile == "/run/nix-update-remote/status.json";
+            assert lib.hasInfix "--state-dir /persistent/nix-update-remote" execStart;
+            assert lib.hasInfix "--status-file /run/nix-update-remote/status.json" execStart;
+            assert lib.hasInfix "--ssh-listener 192.0.2.10:22" execStart;
+            assert lib.hasInfix "'[2001:db8::10]:2222:wildcard'" execStart;
+            assert !(closureHost.systemd.services.nix-update-remote.serviceConfig ? StateDirectory);
+            nixpkgs.legacyPackages.x86_64-linux.runCommand "v2-module-guards" { } "touch $out";
       };
     };
 }
